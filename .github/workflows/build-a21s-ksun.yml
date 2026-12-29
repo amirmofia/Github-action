@@ -1,0 +1,277 @@
+name: Build A217F Kernel (KernelSU-Next)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source git URL"
+        required: true
+        default: "https://github.com/a7amohammed/A217FXXSCDXE2"
+      kernel_branch:
+        description: "Kernel source branch"
+        required: true
+        default: "main"
+      defconfig:
+        description: "Defconfig file name under arch/arm64/configs/"
+        required: true
+        default: "exynos850-a21snsxx_defconfig"
+      clang_url:
+        description: "Clang tarball URL (.tar.gz or .tar.xz) containing bin/clang"
+        required: true
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz"
+      ksu_ref:
+        description: "KernelSU-Next branch, tag or commit"
+        required: true
+        default: "dev"
+      device_name:
+        description: "Device name used in the zip name"
+        required: true
+        default: "A217F"
+      dtb_glob:
+        description: "DTB glob relative to arch/arm64/boot/ (empty to skip)"
+        required: false
+        default: "dts/samsung/a21s/*.dtb"
+      clean_build:
+        description: "Run make mrproper before building"
+        type: boolean
+        default: false
+      release_tag:
+        description: "GitHub Release tag (empty = no release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
+  KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh
+
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      CLANG_URL: ${{ inputs.clang_url }}
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+    steps:
+      - name: Validate inputs and links
+        run: |
+          set -Eeuo pipefail
+          check_url() {
+            if curl -fsSLI --retry 3 --retry-all-errors -o /dev/null "$1"; then
+              echo "OK   $1"
+            else
+              echo "::error::Unreachable: $1"; exit 1
+            fi
+          }
+          [ -n "$CLANG_URL" ] || { echo "::error::clang_url is required"; exit 1; }
+          check_url "$CLANG_URL"
+          check_url "$KSU_SETUP_URL"
+          check_url "$ANYKERNEL_REPO"
+          git ls-remote --exit-code "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" >/dev/null \
+            || { echo "::error::Branch $KERNEL_BRANCH not found in $KERNEL_REPO"; exit 1; }
+          git ls-remote --exit-code https://github.com/KernelSU-Next/KernelSU-Next.git \
+            "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" >/dev/null 2>&1 \
+            || echo "::warning::KSU_REF '$KSU_REF' is not a branch or tag; assuming a commit hash"
+          echo "All required links validated."
+  build:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      CLANG_URL: ${{ inputs.clang_url }}
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      DEVICE: ${{ inputs.device_name }}
+      DTB_GLOB: ${{ inputs.dtb_glob }}
+      CLEAN: ${{ inputs.clean_build }}
+      PLATFORM_VERSION: "12"
+      ANDROID_MAJOR_VERSION: "s"
+      CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
+    steps:
+      - name: Free disk space
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+      - name: Install build dependencies
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            build-essential python3 cpio kmod lz4 zip \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+      - name: Clone kernel source
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          test -f kernel/arch/arm64/configs/"$DEFCONFIG" \
+            || { echo "::error::Defconfig $DEFCONFIG not found in arch/arm64/configs/"; exit 1; }
+          test -f kernel/Makefile || { echo "::error::Makefile not at repo root"; exit 1; }
+          echo "Kernel commit: $(git -C kernel rev-parse HEAD)"
+      - name: Restore toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: kernel/toolchain
+          key: clang-${{ inputs.clang_url }}
+
+      - name: Fetch toolchain
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CLANG_DIR"
+          curl -fsSL --retry 3 --retry-all-errors -o clang.tar "$CLANG_URL"
+          tar -xf clang.tar -C "$CLANG_DIR"
+          rm -f clang.tar
+          if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+            nested="$(find "$CLANG_DIR" -mindepth 2 -maxdepth 2 -type f -path '*/bin/clang' | head -1)"
+            test -n "$nested" || { echo "::error::bin/clang not found in archive"; exit 1; }
+            src_root="$(dirname "$(dirname "$nested")")"
+            cp -a "$src_root"/. "$CLANG_DIR"/
+          fi
+      - name: Verify toolchain
+        run: |
+          set -Eeuo pipefail
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::Clang missing at $CLANG_DIR/bin/clang"; exit 1; }
+          echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$CLANG_DIR/bin/clang" --version
+      - name: Add KernelSU-Next
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-all-errors "$KSU_SETUP_URL" -o setup.sh
+          sh setup.sh "$KSU_REF"
+          test -L drivers/kernelsu || test -L common/drivers/kernelsu \
+            || { echo "::error::KernelSU-Next symlink not created"; exit 1; }
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          if [ "$CLEAN" = "true" ]; then make mrproper; fi
+          make O=out $MAKE_FLAGS "$DEFCONFIG"
+          scripts/config --file out/.config -e KSU -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
+          make O=out $MAKE_FLAGS olddefconfig
+      - name: Assert required config symbols
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          for sym in CONFIG_KSU=y CONFIG_ZRAM=y; do
+            grep -q "^${sym}$" out/.config || { echo "::error::Missing $sym in final config"; exit 1; }
+          done
+          grep -q '^CONFIG_CRYPTO_LZ4=y$' out/.config \
+            || echo "::warning::CONFIG_CRYPTO_LZ4 is not enabled in the final config"
+          echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES=' out/.config || echo unset)"
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          make -j"$(nproc)" O=out $MAKE_FLAGS 2>&1 | tee ../build.log
+      - name: Check outputs
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          test -f out/arch/arm64/boot/Image || { echo "::error::Kernel Image not produced"; exit 1; }
+          cat out/include/config/kernel.release > ../kernel-release.txt
+      - name: Package AnyKernel3 zip
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 "$ANYKERNEL_REPO" anykernel
+          cp kernel/out/arch/arm64/boot/Image anykernel/
+          if [ -n "$DTB_GLOB" ]; then
+            shopt -s nullglob
+            dtbs=( kernel/out/arch/arm64/boot/$DTB_GLOB )
+            if [ "${#dtbs[@]}" -eq 0 ]; then
+              echo "::error::No DTB matched $DTB_GLOB"; exit 1
+            fi
+            cp "${dtbs[@]}" anykernel/
+          fi
+          ZIP="KSUNext-${DEVICE}-$(date +%Y%m%d).zip"
+          (cd anykernel && zip -r9 "../$ZIP" . -x '.git*' -x 'README*')
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+      - name: Checksums, manifest and summary
+        run: |
+          set -Eeuo pipefail
+          sha256sum "$ZIP_NAME" > SHA256SUMS.txt
+          SHA="$(cut -d' ' -f1 SHA256SUMS.txt)"
+          KREL="$(cat kernel-release.txt)"
+          KCOMMIT="$(git -C kernel rev-parse HEAD)"
+          python3 - "$ZIP_NAME" "$SHA" "$KREL" "$KCOMMIT" <<'PY' > manifest.json
+          import json, os, sys
+          zip_name, sha, krel, kcommit = sys.argv[1:5]
+          print(json.dumps({
+              "device": os.environ["DEVICE"],
+              "kernel_repo": os.environ["KERNEL_REPO"],
+              "kernel_branch": os.environ["KERNEL_BRANCH"],
+              "kernel_commit": kcommit,
+              "defconfig": os.environ["DEFCONFIG"],
+              "kernel_release": krel,
+              "ksu_ref": os.environ["KSU_REF"],
+              "zip": zip_name,
+              "sha256": sha,
+          }, indent=2))
+          PY
+          {
+            echo "## Build summary"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Device | $DEVICE |"
+            echo "| Kernel release | $KREL |"
+            echo "| Kernel commit | $KCOMMIT |"
+            echo "| Defconfig | $DEFCONFIG |"
+            echo "| KernelSU-Next ref | $KSU_REF |"
+            echo "| Zip | $ZIP_NAME |"
+            echo "| SHA-256 | $SHA |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dist
+          path: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
+            manifest.json
+            kernel-release.txt
+            build.log
+          retention-days: 14
+
+  release:
+    if: ${{ inputs.release_tag != '' }}
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+      DEVICE: ${{ inputs.device_name }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-dist
+          path: dist
+
+      - name: Publish release
+        run: |
+          set -Eeuo pipefail
+          gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt dist/manifest.json \
+            --title "$DEVICE KernelSU-Next $TAG" \
+            --notes "KernelSU-Next ref: $KSU_REF"
